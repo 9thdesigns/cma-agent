@@ -13,6 +13,8 @@ import { getRuntime, installedRuntimes, isInstalled, RUNTIMES } from "./runtimes
 import { browserTurnWorkspace } from "./runtimes/cursor.js"
 import { loginCommand, signedOutError } from "./runtimes/shared.js"
 import { resolveRepo, runCommand, COMMANDS } from "./repos.js"
+import { MT_DISK_COMMANDS } from "./mt/commands.js"
+import { startBridgeKeeper } from "./mt/keeper.js"
 import { holdWorkdirs, keepDays, saveDeviceKeepDays, tidyMachine, TIDY_EVERY_MS } from "./tidy.js"
 import { createDiskGuard } from "./disk.js"
 import * as hosted from "./hosted.js"
@@ -20,6 +22,7 @@ import { classifySubscription, isHosted, LOGIN_KINDS } from "./hosted_status.js"
 import { logProgressFailure } from "./progress_failure.js"
 import { partialStream } from "./partial_delta.js"
 import { VERSION } from "./version.js"
+import { handleInstallerJob, INSTALLER_KINDS, respawnSelf } from "./installer.js"
 
 const HEARTBEAT_MS = 30000
 // Re-scan occasionally so a login that expired in the background shows as
@@ -90,7 +93,11 @@ export function maxJobs(serverValue = null) {
 
 export async function start({ log = console.log } = {}) {
   let installed = installedRuntimes()
-  if (installed.length === 0 && isHosted()) {
+  // A MetaTrader machine drives a trading terminal through the mt.* commands
+  // and has no coding CLI by design, so there is none to reinstall and none
+  // to stop for.
+  const wantsCli = isHosted() && !hosted.runsWithoutCli()
+  if (installed.length === 0 && wantsCli) {
     // On a laptop, exiting with the install links is right: a person is
     // there to follow them. On a machine Configure My AI runs, exiting just
     // stops the machine — the server wakes it, it stops again, and every
@@ -100,13 +107,20 @@ export async function start({ log = console.log } = {}) {
     await hosted.repairRuntime({ log }).catch(() => {})
     installed = installedRuntimes()
   }
-  if (installed.length === 0) {
+  if (installed.length === 0 && wantsCli) {
     log("! No coding CLI this companion can drive is installed on this machine.")
     for (const runtime of RUNTIMES) log(`    ${runtime.name}: ${runtime.install}`)
     return 1
   }
+  // A laptop with nothing installed yet keeps running: the Devices page
+  // picks its provider and installs it from there (src/installer.js).
+  if (installed.length === 0 && hosted.runsWithoutCli()) {
+    log("· MetaTrader machine: no coding CLI here, by design.")
+  } else if (installed.length === 0) {
+    log("· No coding CLI installed yet. Pick a provider for this computer on the Devices page and press Install.")
+  }
 
-  const versions = await runtimeVersions()
+  let versions = await runtimeVersions()
   // What this machine can run that the server could not have known — the
   // models somebody pulled themselves. Refreshed on every rescan below, so
   // `ollama pull` shows up in the web app's picker within ten minutes without
@@ -122,7 +136,7 @@ export async function start({ log = console.log } = {}) {
   }
 
   const summary = installed.map((r) => `${r.name} ${versions[r.id] || "?"}`).join(" · ")
-  log(`cma-agent ${VERSION} · ${summary}`)
+  log(`cma-agent ${VERSION}${summary ? ` · ${summary}` : ""}`)
   log(`Host: ${os.hostname()}`)
   if (isHosted()) {
     log(`Hosted by Configure My AI — sleeps after ${Math.round(hosted.IDLE_MS / 60000)} idle minutes, checks for updates daily.`)
@@ -151,10 +165,16 @@ export async function start({ log = console.log } = {}) {
   // How busy this machine is, for the hosted supervisor: how many runs are
   // in flight across both lanes, and when the last one started or ended.
   const activity = { inflight: 0, lastJobAt: Date.now() }
+  // MetaTrader plans on this machine (src/mt/keeper.js, started below), and
+  // whether the server says one is running here. Either one keeps a cloud
+  // machine from idling to sleep: an EA only trades while its terminal is up.
+  let mtKeeper = null
+  let serverKeepAwake = false
   let supervisor = null
   if (isHosted()) {
     supervisor = hosted.supervise({
       activity, log,
+      keepAwake: () => serverKeepAwake || (mtKeeper?.activePlans() ?? 0) > 0,
       exit: (code) => {
         exitCode = code
         running = false
@@ -184,9 +204,13 @@ export async function start({ log = console.log } = {}) {
         agentVersion: VERSION, runtimeVersions: versions, runtimeModels: models,
         // How full a cloud machine's disk is, so its page can say so before
         // a job has to be refused over it. One statfs call.
-        diskUsedPct: diskGuard ? diskGuard.usedPct() : null
+        diskUsedPct: diskGuard ? diskGuard.usedPct() : null,
+        // What the trading terminal last said, when plans are deployed
+        // here. The server marks the machine when this goes quiet.
+        mt: mtKeeper?.report() ?? null
       })
       applySettings(data?.device, limits, log)
+      serverKeepAwake = data?.device?.keep_awake === true
       // A cloud machine hears about a newer companion here, within a
       // heartbeat of the release, instead of at its next daily check.
       if (data?.companion?.update) supervisor?.nudge()
@@ -220,6 +244,21 @@ export async function start({ log = console.log } = {}) {
     return profiles
   }
 
+  // After the Devices page installs or updates a CLI: the new version and
+  // its logins reach the server now, not at the next rescan. After a
+  // companion update: stop taking work, and hand over to the new build.
+  let restartRequested = false
+  installerHooks.afterJob = async (data) => {
+    versions = await runtimeVersions().catch(() => versions)
+    await rescan()
+    await beat()
+    if (data?.restart && !isHosted()) {
+      log(`· cma-agent ${data.agent_version} is installed — restarting into it once the work in flight finishes.`)
+      restartRequested = true
+      running = false
+    }
+  }
+
   await beat()
   warnSignedOut(await rescan(), log)
   const heartbeatTimer = setInterval(beat, HEARTBEAT_MS)
@@ -234,6 +273,15 @@ export async function start({ log = console.log } = {}) {
   const tidy = () => (diskGuard ? diskGuard.sweep().catch(() => {}) : runTidy())
   tidy()
   const tidyTimer = setInterval(tidy, TIDY_EVERY_MS)
+
+  // MetaTrader plans on this machine may only trade while this process is
+  // alive: each minute their limits file gets a new expiry (src/mt/keeper.js).
+  // Starting it also brings back a terminal whose plans were deployed
+  // before this machine restarted, and keeps a paired computer awake
+  // while they run.
+  // An order a plan is asking about goes to the server now, not at the next
+  // heartbeat (the keeper spaces these out).
+  mtKeeper = startBridgeKeeper({ log, onProposal: beat })
 
   log(`Waiting for work — up to ${limits.jobs} at a time. Leave this running.`)
   // A cloud machine reports how this boot went, now that it is listening.
@@ -259,9 +307,16 @@ export async function start({ log = console.log } = {}) {
     clearInterval(heartbeatTimer)
     clearInterval(rescanTimer)
     clearInterval(tidyTimer)
+    mtKeeper.stop()
     supervisor?.stop()
+    installerHooks.afterJob = null
   }
 
+  if (restartRequested) {
+    process.off("SIGINT", stop)
+    process.off("SIGTERM", stop)
+    return respawnSelf()
+  }
   return exitCode
 }
 
@@ -489,7 +544,7 @@ function logAccounts(runtimes, log) {
 
 // The commands that put files on the disk. The rest only read, and a full
 // disk is no reason to refuse someone a look at their own branches.
-const DISK_COMMANDS = new Set(["repo.ensure", "workspace.ensure"])
+const DISK_COMMANDS = new Set(["repo.ensure", "workspace.ensure", ...MT_DISK_COMMANDS])
 
 // Does this kind of job need room on the disk? Every model turn does (a CLI
 // writes as it works); a sign-in never does, and must keep working on a
@@ -499,10 +554,41 @@ export function needsDisk(kind) {
   return kind in COMMANDS ? DISK_COMMANDS.has(kind) : true
 }
 
+// What start() wants to hear after an installer job (see there). A module
+// slot rather than an argument so handleJob keeps its signature.
+export const installerHooks = { afterJob: null }
+
 // One claimed job, start to finish. Exported for the tests: what a job is
 // refused with has to be checked where it is actually posted.
 export async function handleJob(job, log, { diskGuard = null } = {}) {
   const started = Date.now()
+
+  // The Devices page managing this computer's provider: install, update or
+  // check a CLI, or update the companion. A fixed recipe per runtime
+  // (src/installer.js); the server only names which. A cloud machine is
+  // built and updated by its own path (src/hosted.js), never this one.
+  if (INSTALLER_KINDS.has(job.kind)) {
+    log(`→ ${job.kind}${job.params?.runtime ? ` ${job.params.runtime}` : ""}…`)
+    let data = null
+    try {
+      if (isHosted()) throw new Error("A cloud machine installs its own runtime; this runs on a computer you paired.")
+      data = await handleInstallerJob(job, {
+        log,
+        progress: (note, options = {}) => api.reportProgress(job.id, note, options).catch(() => {})
+      })
+      await api.submitResult(job.id, { data })
+      log(`✓ ${job.kind} in ${Math.round((Date.now() - started) / 1000)}s${data?.version ? ` · ${data.version}` : ""}`)
+    } catch (error) {
+      try {
+        await api.submitResult(job.id, { error: error.message })
+      } catch (_reportError) {
+        log(`! Couldn't report the failure for job ${job.id}`)
+      }
+      log(`✗ ${error.message}`)
+    }
+    if (installerHooks.afterJob) await installerHooks.afterJob(data).catch(() => {})
+    return
+  }
 
   // A cloud machine's sign-in relay: start the vendor's no-browser flow,
   // hand it the code the person pasted, or stop it. Refused on a laptop,
@@ -559,6 +645,19 @@ export async function handleJob(job, log, { diskGuard = null } = {}) {
         log(`! Couldn't report the failure for job ${job.id}`)
       }
       log(`✗ ${error.message}`)
+    }
+    return
+  }
+
+  // A kind this build has never heard of is refused, not run as a model
+  // turn: a newer server's command must never become a prompt.
+  if (kind !== "completion") {
+    const message = `This companion (cma-agent ${VERSION}) doesn't know how to run "${kind}". Update cma-agent.`
+    log(`✗ ${message}`)
+    try {
+      await api.submitResult(job.id, { error: message })
+    } catch (_error) {
+      log(`! Couldn't report the refusal for job ${job.id}`)
     }
     return
   }

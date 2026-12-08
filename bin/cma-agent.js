@@ -30,7 +30,7 @@ Runtimes this build can drive:
 ${RUNTIMES.map((r) => `  ${r.id.padEnd(12)} ${r.name} (${r.cli})`).join("\n")}
 
 Setup
-  pair                          Link this machine to your Configure My AI account
+  pair [code]                   Link this machine to your Configure My AI account
   verify                        Restore a session that lapsed after two weeks
   status                        Show pairing, session and login state
 
@@ -144,13 +144,10 @@ async function cmdPair(args) {
 
   const installed = installedRuntimes()
   if (installed.length === 0) {
-    // One message for one cause. This used to say "isn't installed, or isn't
-    // on PATH" and then advise installing it — which is the wrong remedy for
-    // the more common half of that sentence, and sends someone to reinstall
-    // software they already have.
-    console.error("No coding CLI this companion can drive is installed on this machine:")
-    for (const runtime of RUNTIMES) console.error(`  ${runtime.name}: ${runtime.install}`)
-    return 1
+    // Not a reason to stop any more: pick the provider on the Devices page
+    // and it installs it here (src/installer.js).
+    console.log("No coding CLI installed yet — that's fine. After pairing, pick this computer's")
+    console.log("provider on the Devices page and press Install.\n")
   }
 
   for (const runtime of installed) {
@@ -175,7 +172,9 @@ async function cmdPair(args) {
   const codeSource = alreadyPaired
     ? "Pairing code (Devices → this machine → Reconnect)"
     : `Pairing code from ${serverUrl()}/devices/setup`
-  const code = args.code || (await ask(`${codeSource}: `))
+  // `cma-agent pair ABCD2345` — the one line the Devices page shows — or
+  // --code, or asked for.
+  const code = String(args.code || args._[0] || "").trim() || (await ask(`${codeSource}: `))
   if (!code) {
     console.error("No code entered.")
     return 1
@@ -201,9 +200,19 @@ async function cmdPair(args) {
     // A companion that was already running is still holding the old token, so
     // "now run start" is the wrong instruction for the case that brought most
     // people here.
-    console.log(alreadyPaired ? "\nRestart the companion so it picks this up: cma-agent start"
-                              : "\nNow run: cma-agent start")
-    return 0
+    // Paired is not the goal — taking work is, and everything after this
+    // (picking the provider, installing it) is done from the Devices page
+    // against a running companion. So keep going, the way runtimes:login
+    // does; --no-start or a non-interactive shell prints the command instead.
+    if (args["no-start"] || !stdout.isTTY) {
+      console.log(alreadyPaired ? "\nRestart the companion so it picks this up: cma-agent start"
+                                : "\nNow run: cma-agent start")
+      return 0
+    }
+    if (alreadyPaired) console.log("\nStop any other cma-agent still running for the previous account.")
+    console.log("\nStarting the companion — leave this window open (Ctrl-C to stop).")
+    console.log("Next: pick this computer's provider on the Devices page.\n")
+    return start()
   } catch (error) {
     console.error(`\n✗ ${error.message}`)
     return 1

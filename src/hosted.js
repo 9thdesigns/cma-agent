@@ -15,7 +15,7 @@ import { cliOwnLoginStatus, forgetAuthStatus } from "./auth_status.js"
 import { BOOT_STAGES_PATH, classifySubscription, hostedRuntimeId, isHosted, LOGIN_KINDS } from "./hosted_status.js"
 import { VERSION } from "./version.js"
 
-export { BOOT_STAGES_PATH, isHosted, hostedRuntimeId, LOGIN_KINDS } from "./hosted_status.js"
+export { BOOT_STAGES_PATH, isHosted, hostedRuntimeId, LOGIN_KINDS, runsWithoutCli } from "./hosted_status.js"
 
 // ---------------------------------------------------------------------------
 // Hosted mode: what the companion does differently on a machine Configure My
@@ -1016,7 +1016,8 @@ function readProcSwaps() {
 export function createIdleClock({
   activity, exit, log = () => {}, now = Date.now,
   askToSleep = (body) => api.hostedSleep(body), canSuspend = () => canBeSuspended(), onResume = () => {},
-  busy = () => installInProgress() || repairInProgress()
+  busy = () => installInProgress() || repairInProgress(),
+  keepAwake = () => false
 }) {
   let stopping = false
   let suspendAskedAt = null
@@ -1082,6 +1083,14 @@ export function createIdleClock({
       // woken for any other reason keeps the normal idle.
       // Never under an install or a reinstall; the next tick asks again.
       if (busy()) return
+      // A MetaTrader plan is running here (the server's keep_awake flag, or
+      // a plan this machine knows it has deployed): the server is not even
+      // asked. Counted as activity, so the machine gets a whole idle of its
+      // own after the last plan stops.
+      if (keepAwake()) {
+        activity.lastJobAt = now()
+        return
+      }
       const reason = idle() ? "idle" : (unusedAskDue() ? "unused" : null)
       if (!reason) return
 
@@ -1220,11 +1229,11 @@ export function createUpdater({
 // the update check, over the runner's activity counter. `exit(code)` is the
 // runner's way out; it finishes what is in flight first.
 // ---------------------------------------------------------------------------
-export function supervise({ activity, log, exit }) {
+export function supervise({ activity, log, exit, keepAwake = () => false }) {
   let updater = null
 
   const clock = createIdleClock({
-    activity, log, exit,
+    activity, log, exit, keepAwake,
     onResume: ({ wasSuspended, at }) => {
       api.abortLongPolls()
       if (wasSuspended) reportResume({ resumedAt: at }).catch(() => {})

@@ -96,7 +96,7 @@ export function pair({ code, name, platform, agentVersion, profiles }) {
 // `disk_used_pct` is a cloud machine saying how full its disk is (see
 // src/disk.js). Only sent when there is a number to send, so a laptop — and
 // an older server — sees exactly the payload it always did.
-export function heartbeat({ agentVersion, runtimeVersions = {}, runtimeModels = {}, diskUsedPct = null }) {
+export function heartbeat({ agentVersion, runtimeVersions = {}, runtimeModels = {}, diskUsedPct = null, mt = null }) {
   const body = {
     agent_version: agentVersion,
     runtime_versions: runtimeVersions,
@@ -104,6 +104,9 @@ export function heartbeat({ agentVersion, runtimeVersions = {}, runtimeModels = 
     claude_code_version: runtimeVersions.claude_code || null
   }
   if (Number.isFinite(diskUsedPct)) body.disk_used_pct = diskUsedPct
+  // The MetaTrader terminal's own heartbeat, only from a machine with a
+  // plan deployed (src/mt/keeper.js).
+  if (mt) body.mt = mt
 
   return request("/api/agent/v1/heartbeat", { method: "POST", body }).then((r) => r.data)
 }
@@ -267,4 +270,12 @@ export function submitResult(jobId, payload) {
     method: "POST",
     body: payload
   }).then((r) => r.data)
+}
+
+// The one-time password for a MetaTrader sign-in (src/mt/login.js). The job
+// carries only a key; this trades it for the password, once. The server
+// deletes it on this read, and only answers the machine the job was sent
+// to. The answer is returned to the caller and never logged here.
+export function mtHandoff(key) {
+  return request("/api/agent/v1/mt/handoff", { method: "POST", body: { key } }).then((r) => r.data?.password ?? null)
 }

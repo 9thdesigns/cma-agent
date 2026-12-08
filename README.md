@@ -306,12 +306,37 @@ that is what lets Homebrew resolve the short form.
 ## Setup
 
 ```sh
-cma-agent pair      # enter the code from /devices/setup
-cma-agent start     # wait for work
+cma-agent pair ABCD-2345   # the code from Devices → Connect a computer; starts the companion
 ```
 
-`cma-agent status` shows pairing state, Claude Code version, and every Claude
-login it can see.
+`pair` goes straight on to `cma-agent start` in a terminal (`--no-start`, or a
+non-interactive shell, prints the command instead). No coding CLI needs to be
+installed first. `cma-agent status` shows pairing state, CLI versions, and
+every login it can see.
+
+### Picking and installing the provider from the Devices page
+
+A paired computer runs **one provider**. Pick it on the Devices page; the page
+then offers **Install** (CLI missing), **Update** (behind the registry), or says
+**Ready**. Each press queues a job the companion runs with its own fixed
+recipe (`src/installer.js`), streaming each step back onto the row:
+
+| Runtime | Install / update |
+| --- | --- |
+| `claude_code` | `npm install -g @anthropic-ai/claude-code@latest` |
+| `codex` | `npm install -g @openai/codex@latest` |
+| `gemini_cli` | `npm install -g @google/gemini-cli@latest` |
+| `grok` | `npm install -g @xai-official/grok@latest` |
+| `cursor` | `curl -fsS https://cursor.com/install \| bash`; update: `cursor-agent update` |
+
+The server sends only a job kind (`runtime.install`, `runtime.update`,
+`runtime.select`, `agent.update`) and a runtime id — never a command. A runtime
+or kind outside these tables is refused, and so is any job kind this build does
+not know (it is never run as a model turn). `agent.update` runs `brew update &&
+brew upgrade cma-agent` (or `npm install -g` from the mirror when the companion
+was not installed with Homebrew) and then restarts into the new build. Every
+job is authenticated with this device's token and audited on the server. Signing
+in stays on the computer: `cma-agent runtimes:login --runtime <id>`.
 
 ## More than one account
 

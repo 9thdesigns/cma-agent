@@ -107,3 +107,34 @@ test("every written path is excluded from git, per exact slug", async () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test("files beside SKILL.md are written, and hostile paths are refused", async () => {
+  const dir = tmpdir()
+  try {
+    const skill = {
+      ...SKILL("pstack-poteto-mode", "See worker.md."),
+      files: [
+        { path: "worker.md", content: "worker notes" },
+        { path: "references/api.md", content: "api" },
+        { path: "../escape.md", content: "x" },
+        { path: "/etc/passwd", content: "x" },
+        { path: ".hidden/a.md", content: "x" },
+        { path: "SKILL.md", content: "not this" },
+      ],
+    }
+    await writeSkills(dir, [skill])
+
+    const root = path.join(dir, ".claude/skills/pstack-poteto-mode")
+    assert.equal(fs.readFileSync(path.join(root, "worker.md"), "utf8"), "worker notes")
+    assert.equal(fs.readFileSync(path.join(root, "references/api.md"), "utf8"), "api")
+    assert.match(fs.readFileSync(path.join(root, "SKILL.md"), "utf8"), /See worker\.md/)
+    assert.ok(!fs.existsSync(path.join(dir, ".claude/skills/escape.md")), "no climbing out")
+    assert.ok(!fs.existsSync(path.join(root, ".hidden")), "no hidden paths")
+
+    // A file the server stopped sending goes on the next write.
+    await writeSkills(dir, [SKILL("pstack-poteto-mode", "See worker.md.")])
+    assert.ok(!fs.existsSync(path.join(root, "worker.md")))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

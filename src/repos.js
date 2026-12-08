@@ -6,6 +6,7 @@ import os from "node:os"
 import { HOME, readConfig, writeConfig } from "./config.js"
 import { isHosted } from "./hosted_status.js"
 import { gitEnvFor } from "./git_auth.js"
+import { MT_COMMANDS } from "./mt/commands.js"
 
 // ---------------------------------------------------------------------------
 // Local repositories.
@@ -832,6 +833,26 @@ const SKILL_ROOTS = [".agents/skills", ".claude/skills", ".gemini/skills"]
 const SKILL_MANIFEST = ".agents/.cma-skills.json"
 const SKILL_MAX_BYTES = 64_000
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+// Files a skill ships beside SKILL.md (references/, scripts/, worker.md):
+// relative paths only, at most two levels, no dot-segments, size-capped.
+const SKILL_FILE_MAX_BYTES = 32_000
+const SKILL_MAX_FILES = 8
+const SKILL_FILE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}(\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99})?$/
+
+// The safe subset of a skill's `files`: [{ rel, content }]. A path that is
+// absolute, climbs out, hides itself or names SKILL.md is dropped.
+export function skillFiles(skill) {
+  const files = Array.isArray(skill && skill.files) ? skill.files : []
+  const out = []
+  for (const file of files) {
+    if (out.length >= SKILL_MAX_FILES) break
+    const rel = String((file && file.path) || "")
+    if (!SKILL_FILE_RE.test(rel) || rel.split("/").some((part) => part === ".." || part.startsWith("."))) continue
+    if (rel.toUpperCase() === "SKILL.MD" || typeof file.content !== "string") continue
+    out.push({ rel, content: file.content.slice(0, SKILL_FILE_MAX_BYTES) })
+  }
+  return out
+}
 
 export async function writeSkills(dir, skills) {
   try {
@@ -881,10 +902,20 @@ export async function writeSkills(dir, skills) {
 
     for (const skill of writable) {
       const body = String(skill.skill_md).slice(0, SKILL_MAX_BYTES)
+      const files = skillFiles(skill)
       for (const root of SKILL_ROOTS) {
         const skillDir = path.join(dir, root, String(skill.slug))
+        // Rewritten whole each time, so a file the server stopped sending
+        // does not linger beside a newer SKILL.md.
+        fs.rmSync(skillDir, { recursive: true, force: true })
         fs.mkdirSync(skillDir, { recursive: true, mode: 0o700 })
         fs.writeFileSync(path.join(skillDir, "SKILL.md"), body, { mode: 0o600 })
+        for (const file of files) {
+          const target = path.resolve(skillDir, file.rel)
+          if (!target.startsWith(skillDir + path.sep)) continue
+          fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 })
+          fs.writeFileSync(target, file.content, { mode: 0o600 })
+        }
       }
     }
 
@@ -1208,7 +1239,9 @@ export const COMMANDS = {
   "git.diff": diff,
   "git.push": push,
   "git.branch.rename": branchRename,
-  "git.branch.delete": branchDelete
+  "git.branch.delete": branchDelete,
+  // MetaTrader: install, status, write, compile, test (src/mt/commands.js).
+  ...MT_COMMANDS
 }
 
 export async function runCommand(kind, params = {}) {

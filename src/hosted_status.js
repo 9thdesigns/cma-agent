@@ -18,6 +18,15 @@ export function hostedRuntimeId() {
   return String(process.env.CMA_HOSTED_RUNTIME || "").trim() || null
 }
 
+// Cloud machines that are not built around a coding CLI. `metatrader` runs a
+// trading terminal through the mt.* commands (src/mt), so a missing CLI is
+// how it is meant to be, not a broken install to repair or exit over.
+const NO_CLI_RUNTIMES = new Set(["metatrader"])
+
+export function runsWithoutCli() {
+  return isHosted() && NO_CLI_RUNTIMES.has(hostedRuntimeId())
+}
+
 export const LOGIN_KINDS = new Set(["login.start", "login.code", "login.cancel"])
 
 // Where boot.sh stamps this boot's stages (see hosted.js, "Boot stages").
