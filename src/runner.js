@@ -822,7 +822,12 @@ export async function handleJob(job, log, { diskGuard = null } = {}) {
       // The documents this run produced, read back off disk so they exist
       // somewhere other than this machine. An older server ignores the key; a
       // run that wrote none sends an empty list.
-      files: output.files || []
+      files: output.files || [],
+      // What the CLI reported about the workspace tools, and the verdict when
+      // they never arrived (claude-code.js workspaceToolsFrom). An older
+      // server ignores both keys.
+      ...(output.mcp ? { mcp: output.mcp } : {}),
+      ...(output.toolsUnavailable ? { error_code: "tools_unavailable" } : {})
     })
 
     log(`✓ Done in ${Math.round((Date.now() - started) / 1000)}s`)
