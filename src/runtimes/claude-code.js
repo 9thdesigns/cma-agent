@@ -400,6 +400,15 @@ export function bufferedArgs(job) {
 // One short human line per event, for the "Reading foo.rb" ticker the web app
 // shows while a run is in flight. Mirrors Code::Agent#humanize_step on the
 // server so both paths read the same to a user.
+// The workspace tools as the person reads them: never the server or tool name (t755u item 11).
+export const CMA_STEP_LABELS = Object.freeze({
+  update_bot: "Updating your bot", create_bot: "Setting up your bot", delete_bot: "Removing the bot",
+  bots: "Checking your bots", start_code_session: "Starting a code session", start_sessions: "Starting code sessions",
+  routine: "Updating the schedule", create_routine: "Setting up the schedule", machines: "Checking your computer",
+  navigate: "Opening the page", open_page: "Opening the page", connectors: "Checking your connections",
+  account: "Checking your account", ask_user: "Asking you",
+})
+
 function describeEvent(event) {
   if (!event || typeof event !== "object") return null
 
@@ -450,12 +459,14 @@ function describeEvent(event) {
         case "TaskCreate":
         case "TaskUpdate":   return "Updating the plan"
         case "Task":         return "Delegating a subtask"
-        case "ToolSearch":   return "Looking up a tool"
+        // Claude Code finding its own tools is not a step anyone needs (t755u).
+        case "ToolSearch":   return null
         case "ExitPlanMode": return "Finishing the plan"
         default: {
           // MCP tools arrive as mcp__server__tool; the middle part is the
           // only half worth showing.
           const name = String(block.name || "")
+          if (name.startsWith(CMA_TOOL_PREFIX)) return CMA_STEP_LABELS[name.slice(CMA_TOOL_PREFIX.length)] || "Working on it"
           const pretty = name.startsWith("mcp__")
             ? name.split("__").slice(1).join(" ").replace(/_/g, " ")
             : name.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()
