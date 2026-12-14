@@ -252,6 +252,17 @@ export function isolatedTurn(job) {
 }
 
 // Documented CLI switches, after Rakazo's BRIDGE_ENV (see THIRD_PARTY_NOTICES).
+// A Manager or bot chat turn that mounts its workspace tools loads every one
+// of them up front. Claude Code otherwise defers MCP tools behind its tool
+// search, and a turn that searched before the server answered found nothing
+// and told the person its tools "didn't load". Code sessions (a workdir) keep
+// the CLI's default.
+export const EAGER_TOOLS_ENV = Object.freeze({ ENABLE_TOOL_SEARCH: "false" })
+
+export function eagerToolsTurn(job) {
+  return Boolean(job?.cma_tools?.token) && !job?.workdir
+}
+
 export const ISOLATED_ENV = Object.freeze({
   DISABLE_AUTOUPDATER: "1",
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
@@ -285,12 +296,29 @@ export function prepare(job, { filesDir } = {}) {
 
   const servers = mcpServersFor(job)
   servers[CMA_TOOLS_MCP_SERVER] = { ...servers[CMA_TOOLS_MCP_SERVER], env: envForCmaTools(job) }
-  const file = path.join(dir, `${MCP_CONFIG_PREFIX}${randomBytes(8).toString("hex")}.json`)
+  const stem = `${MCP_CONFIG_PREFIX}${randomBytes(8).toString("hex")}`
+  // The tool list the server shipped with the job, beside the config, so the
+  // tool server serves it without a round trip (mcp_cma_tools.js shippedTools).
+  const schemas = Array.isArray(job.cma_tools.tools) && job.cma_tools.tools.length > 0 ? job.cma_tools.tools : null
+  const schemasFile = schemas ? path.join(dir, `${stem}-tools.json`) : null
+  if (schemasFile) {
+    fs.writeFileSync(schemasFile, JSON.stringify(schemas), { mode: 0o600 })
+    servers[CMA_TOOLS_MCP_SERVER].env = { ...servers[CMA_TOOLS_MCP_SERVER].env, CMA_TOOLS_SCHEMAS_FILE: schemasFile }
+  }
+  const file = path.join(dir, `${stem}.json`)
   fs.writeFileSync(file, JSON.stringify({ mcpServers: servers }), { mode: 0o600 })
   mcpConfigFiles.set(job, file)
+  if (schemasFile) schemaFiles.set(job, schemasFile)
 }
 
+const schemaFiles = new WeakMap()
+
 export function cleanup(job) {
+  const schemasFile = schemaFiles.get(job)
+  if (schemasFile) {
+    schemaFiles.delete(job)
+    fs.rmSync(schemasFile, { force: true })
+  }
   const file = mcpConfigFiles.get(job)
   if (!file) return
   mcpConfigFiles.delete(job)
@@ -615,9 +643,15 @@ function collapseEvents(events) {
   // prompt that produced it, and the last one is where the window actually
   // stands — including after a compaction, which makes this number FALL.
   let contextTokens = 0
+  let usedWorkspaceTool = false
 
   for (const event of events) {
     if (event?.type === "system" && event.subtype === "init" && event.model) initModel = String(event.model)
+    if (event?.type === "system" && event.subtype === "init") out.mcp = workspaceToolsFrom(event)
+    if (event?.type === "assistant" && Array.isArray(event.message?.content) &&
+        event.message.content.some((b) => b?.type === "tool_use" && String(b.name || "").startsWith(CMA_TOOL_PREFIX))) {
+      usedWorkspaceTool = true
+    }
     // Last one wins: each is the plan's state after that request, and the
     // most recent is the one worth showing.
     if (event?.type === "rate_limit_event") planUsage = planUsageFrom(event) || planUsage
@@ -677,7 +711,28 @@ function collapseEvents(events) {
   // assistant had already said is still worth returning; it beats an empty
   // reply, and the caller decides whether a partial answer is acceptable.
   if (!out.content) out.content = assistantText.join("")
+  // The turn mounted the workspace tools but the CLI came up without them,
+  // and nothing was done with them: the server re-runs the turn (or answers
+  // it in the app) instead of keeping a reply written with no tools.
+  if (out.mcp && out.mcp.cma_tools && !out.mcp.ready && !usedWorkspaceTool) out.toolsUnavailable = true
   return { ...out, sawResult }
+}
+
+const CMA_TOOL_PREFIX = `mcp__${CMA_TOOLS_MCP_SERVER}__`
+
+// What system/init says about the workspace tools: the server's status and
+// how many of its tools the CLI actually has. `cma_tools` is null when the
+// turn did not mount them; `ready` is true when a CLI too old to report
+// either is in use (nothing to judge by).
+export function workspaceToolsFrom(event) {
+  const servers = Array.isArray(event?.mcp_servers) ? event.mcp_servers : null
+  const entry = servers ? servers.find((s) => s?.name === CMA_TOOLS_MCP_SERVER) : null
+  if (!entry) return { cma_tools: null, tool_count: 0, ready: true }
+  const tools = Array.isArray(event.tools) ? event.tools : null
+  const count = tools ? tools.filter((t) => String(t?.name ?? t).startsWith(CMA_TOOL_PREFIX)).length : null
+  const status = String(entry.status || "unknown")
+  const ready = status === "connected" && (count === null || count > 0)
+  return { cma_tools: status, tool_count: count ?? 0, ready }
 }
 
 // Which file, if any, this event WROTE.
@@ -896,7 +951,8 @@ export const claudeCode = {
   // alone (prepare, above).
   envFor: (job) => ({
     ...envForGithub(job), ...envForWeb(job), ...envForBrowser(job),
-    ...(isolatedTurn(job) ? ISOLATED_ENV : {})
+    ...(isolatedTurn(job) ? ISOLATED_ENV : {}),
+    ...(eagerToolsTurn(job) ? EAGER_TOOLS_ENV : {})
   }),
   prepare,
   cleanup,

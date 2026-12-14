@@ -18,6 +18,8 @@
 // this bot may use. There is no baked list — these are the bot's tools, not
 // the companion's, and a stale snapshot would offer tools the bot has lost.
 
+import fs from "node:fs"
+
 import { serveMcp } from "./mcp.js"
 
 export const SERVER_NAME = "cma_tools"
@@ -42,7 +44,6 @@ function connection() {
 // Under the engine's ten-minute silence budget (engine.js IDLE_TIMEOUT_MS), so
 // a dead connection becomes an answer the model sees, not a killed run.
 const CALL_TIMEOUT_MS = 540000
-const LIST_TIMEOUT_MS = 15000
 
 async function request(path, { method = "GET", body, timeoutMs, fetchImpl = fetch } = {}) {
   const { endpoint, token } = connection()
@@ -83,10 +84,41 @@ export function validTools(payload) {
   )
 }
 
-export async function listTools({ fetchImpl } = {}) {
-  const { ok, data } = await request("/tools", { timeoutMs: LIST_TIMEOUT_MS, fetchImpl })
-  if (!ok) return []
-  return validTools(data)
+// The tool list the server shipped with the job (CMA_TOOLS_SCHEMAS_FILE, a
+// 0600 file the adapter wrote next to the MCP config). When it is there the
+// list needs no round trip at all, so a slow or refused GET can no longer
+// leave the turn with zero tools. Null when absent or unreadable.
+export function shippedTools(file = process.env.CMA_TOOLS_SCHEMAS_FILE) {
+  if (!file) return null
+  try {
+    const tools = validTools({ tools: JSON.parse(fs.readFileSync(file, "utf8")) })
+    return tools.length > 0 ? tools : null
+  } catch {
+    return null
+  }
+}
+
+// GET <endpoint>/tools, retried: an empty list is the one outcome that makes
+// the turn useless, so a refusal, a 5xx or a timeout is tried again before
+// it is accepted. LIST_WAITS_MS is the pause before each attempt.
+export const LIST_WAITS_MS = [0, 1000, 3000]
+const LIST_ATTEMPT_TIMEOUT_MS = 8000
+
+export async function listTools({ fetchImpl, waits = LIST_WAITS_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let last = "none"
+  for (const wait of waits) {
+    if (wait > 0) await sleep(wait)
+    try {
+      const { ok, status, data } = await request("/tools", { timeoutMs: LIST_ATTEMPT_TIMEOUT_MS, fetchImpl })
+      const tools = ok ? validTools(data) : []
+      if (tools.length > 0) return tools
+      last = ok ? "empty" : String(status)
+    } catch (error) {
+      last = error?.name === "AbortError" ? "timeout" : "error"
+    }
+  }
+  process.stderr.write(`[cma_tools] list failed status=${last}\n`)
+  return []
 }
 
 // The server's answer, as MCP tool output. A refusal or an approval hold is
@@ -102,16 +134,26 @@ export async function callTool(name, args, { fetchImpl } = {}) {
 
 let toolsPromise = null
 
-function currentTools() {
-  toolsPromise ||= listTools().catch(() => [])
-  return toolsPromise
+// A failed (empty) list is never kept: the next tools/list asks again.
+export function currentTools({ list = listTools, shipped = shippedTools } = {}) {
+  const fromJob = shipped()
+  if (fromJob) return Promise.resolve(fromJob)
+  toolsPromise ||= list().catch(() => [])
+  return toolsPromise.then((tools) => {
+    if (!tools || tools.length === 0) toolsPromise = null
+    return tools || []
+  })
+}
+
+export function resetToolsCache() {
+  toolsPromise = null
 }
 
 export async function serve() {
   return serveMcp({
     name: SERVER_NAME,
     tools: [],
-    list: currentTools,
+    list: () => currentTools(),
     call: (name, args) => callTool(name, args)
   })
 }
