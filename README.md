@@ -1,5 +1,12 @@
 # cma-agent
 
+**cma-agent** is the command-line companion for [Configure My AI](https://configuremyai.com) — Your AI Manager.
+It runs Configure My AI work on your own machine through a coding CLI you already installed and signed into, so your chats, bots, and coding sessions can use an AI subscription you already pay for instead of an API key.
+
+- **Subscriptions & local models:** Claude Code, Codex (ChatGPT), Cursor, Grok Build, Antigravity, Gemini CLI, CodeWhale, and local models via Ollama
+- **Apps:** Web, Mac, Windows, Linux, iOS, and Android — [Downloads](https://configuremyai.com/downloads)
+- **Pricing:** Basic $18/month, Pro $80/month, 3-day free trial with no card — [Pricing](https://configuremyai.com/pricing)
+
 Runs Configure My AI work on your own machine, using a coding CLI you already
 installed and signed into — so a configuration can spend a subscription you
 already pay for instead of an API key.
